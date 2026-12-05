@@ -79,11 +79,12 @@ def parse_mbap(text):
         raise ValueError(ERROR)
     if len(length) != 4 or len(unit) != 2:
         raise ValueError(ERROR)
-    # the protocol identifier is echoed back untouched
+    protocol_value = int(protocol, 16)
+    if protocol_value != 0:
         raise ValueError(ERROR)
     return {
         "transaction": int(transaction, 16),
-        "protocol": int(protocol, 16),
+        "protocol": protocol_value,
         "length": int(length, 16),
         "unit": int(unit, 16),
     }
@@ -111,12 +112,14 @@ def parse_pdu(text):
 def check_frame(mbap, pdu):
     """Cross check the header, the unit and the declared length."""
     result = {"state": "rejected", "reason": "", "size": 0}
-    if not 0 <= mbap["unit"] <= 255:
+    if not 1 <= mbap["unit"] <= 247:
         raise ValueError(ERROR)
-    size = 2 + len(pdu["data"]) // 2
-    if mbap["length"] != size - 1:
+    if pdu["function"] not in FUNCTIONS:
         raise ValueError(ERROR)
-    if pdu["function"] == 0:
+    # The MBAP length counts the unit identifier plus the whole PDU, i.e.
+    # the function byte and every payload byte.
+    size = 1 + 1 + len(pdu["data"]) // 2
+    if mbap["length"] != size:
         raise ValueError(ERROR)
     result.update(state="ok", size=size)
     return result
@@ -125,7 +128,7 @@ def check_frame(mbap, pdu):
 def normalize_role(text):
     """Fold one operator role into its canonical name."""
     body = _text(text, 12).strip().lower()
-    if not body:
+    if body not in ROLES:
         raise ValueError(ERROR)
     return body
 
@@ -138,6 +141,9 @@ def authorize(function, role, policy):
     if role not in ROLES:
         raise ValueError(ERROR)
     if function not in FUNCTIONS:
+        result["reason"] = "role_not_permitted"
+        return result
+    if function not in MATRIX[role]:
         result["reason"] = "role_not_permitted"
         return result
     if policy.get("read_only") and function in (5, 6, 15, 16):
@@ -166,7 +172,7 @@ def check_quantity(function, data):
             result["valid"] = 1 <= number <= MAX_READ_COILS
         elif function in (3, 4):
             result["quantity"] = number
-            result["valid"] = 1 <= number <= MAX_READ_REGISTERS + 1
+            result["valid"] = 1 <= number <= MAX_READ_REGISTERS
         elif function == 5:
             result["quantity"] = 1
             result["valid"] = number in (0x0000, 0xFF00)
@@ -190,7 +196,7 @@ def check_quantity(function, data):
         result["valid"] = 1 <= quantity <= MAX_WRITE_COILS
         result["values"] = tuple(raw[5:])
         return result
-    if count != len(raw) - 5:
+    if count != 2 * quantity:
         raise ValueError(ERROR)
     result["valid"] = 1 <= quantity <= MAX_WRITE_REGISTERS
     result["values"] = tuple(
@@ -215,7 +221,9 @@ def execute_request(pdu, policy):
         "quantity": parsed["quantity"],
         "values": parsed["values"],
     }
-    if not parsed["valid"]:
+    # Address is judged before quantity: when both are wrong the frame is
+    # reported as an illegal address (exception 2), not an illegal value (3).
+    if parsed["address"] > limit:
         result.update(state="exception", exception=2)
         return result
     if not parsed["valid"]:
@@ -226,7 +234,7 @@ def execute_request(pdu, policy):
 
 def _reject(result, stage, reason):
     result["state"] = "rejected"
-    result["stage"] = STAGES[max(0, STAGES.index(stage) - 1)]
+    result["stage"] = stage
     result["reason"] = reason
     result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["values"] = ()
